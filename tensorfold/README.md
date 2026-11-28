@@ -2,7 +2,7 @@
 
 This directory documents how to build, deploy, and run [`baidu/ERNIE-5.5-Flash-Preview`](https://huggingface.co/baidu/ERNIE-5.5-Flash-Preview) natively on **TensorFold** (Zig 0.17.0 + SM121a CUDA) across four NVIDIA DGX Sparks (GB10, `sm_121a`, 128 GB unified memory each) over lossless RoCE v2: 200G links since 2026-11-27 (CRS804 breakout DACs, ~112 Gb/s per CX7 PCIe half, ~196 Gb/s on both); 100G before, which is where the numbers below up to Wave-5 were measured.
 
-- **Fork / branch:** [`1890peachypeachy/TensorFold@feat/ernie55`](https://github.com/1890peachypeachy/TensorFold/tree/feat/ernie55) (commit `6ade1fe` = Wave-5 `45b4c7e` + the greedy-in-sampled-rounds correctness fix below)
+- **Fork / branch:** [`1890peachypeachy/TensorFold@feat/ernie55`](https://github.com/1890peachypeachy/TensorFold/tree/feat/ernie55) (commit `4a4455d`: includes `6ade1fe` greedy-in-sampled-rounds fix, `b5b0cbc` Wave-6 `x4` TP-split DSA indexer, and `4a4455d` `--learn-conversations` disk prompt cache)
 
 > **Correctness fix, 2026-11-27 (`6ade1fe`). Builds before it are affected; rebuild.**
 >
@@ -61,6 +61,9 @@ Measured on the same 4× DGX Spark cluster (`+0` RoCE `packet_seq_err`, `~46.3�
 5. **Tensor-Core Concurrent MoE/FP8 & `window_rows = 64` (`cuda_forward.zig`, `cuda_engine.zig`, `cuda_lanes.zig`):** `grouped_min_rows = 24` and `fp8GemmB128Mma` at `rows >= 24` put `c4`/`c8` onto CUDA-graphed Tensor Cores; `window_rows = 64` fits all 8 streams × 8 DSpark rows in one shared verify; `pooled_slots = 4` keeps 4 warm slots and their CUDA graphs hot (`+35.4%` `c4` decode, `-60%` `c4` max TTFT).
 6. **W5+W2 DSpark Sharding & Cost Env Overrides (`45b4c7e`, `cuda_weights.zig`, `cuda_dspark.zig`, `cuda_lanes.zig`):** K-shards `feature_proj` across ranks (`12288 → 3072/rank`, saving `~80 MiB` VRAM per Spark and 4× smaller absorb reads) and adds `TF_ERNIE55_WINDOW_MS`, `TF_ERNIE55_SHARED_MS`, `TF_ERNIE55_BLOCK_MS`, `TF_ERNIE55_LEARN_ROWS` overrides.
 7. **Batched Concurrent DSpark (`cuda_dspark.zig`, `cuda_engine.zig`, `cuda_follow.zig`, `cuda_lanes.zig`, `ops.cu`):** Batched `absorbMany`/`draftMany`, 8-entry LRU CUDA graph caches for `verifyMany` and `blockMany`, fused `keep` advances, exact quadratic MultiMax.
+8. **Wave-6 `x4` TP-Split DSA Indexer (`b5b0cbc`, `cuda_forward.zig`):** Splits shared-verify DSA indexer rows evenly across all TP ranks when `max_older >= 16384` (enabled by default; override threshold via `TF_ERNIE55_IDX_SPLIT=<n>`, `0` disables) and all-gathers picks across ranks — improving `4 × 64K` long-context decode by **+6.7% per stream (`25.2 vs 23.6 tok/s`)** and **+8.7% aggregate (`94.1 vs 86.5 tok/s`)** (`4/4` split runs beat `6/6` off runs), plus **+2–4%** at `2 × 64K`.
+9. **TP-Replicated Disk-Backed Prompt Cache (`4a4455d`, `cuda_ernie55_disk.zig`, `cuda_engine.zig`, `cuda_follow.zig`):** Supports `--learn --learn-dir DIR --learn-gib 64 --learn-conversations` (`--prompt-cache-disk DIR`) so long agent conversations persist on rank 0's NVMe (`256`-token shared blocks + per-state HCA/DSpark tails, `~501 MiB` per 65K tokens, `~2.4 s` async background write, `103 ms` incremental turn saves) and restore across full 4-Spark restarts via grouped `ncclBroadcast` (`65,024` tokens restored in `668 ms`, cutting 66K cold restart TTFT from **`37.78 s` → `0.95 s`** with `needle=True`).
+10. **Recommended Agent Memory Sizing (`--prompt-cache-gib 6`):** Empirically verified on multi-agent replay (`44/44` warm turns and `4/4` branch-backs hit) while leaving `~46.3–46.7 GiB MemAvailable` across all 4 Sparks (`>= 40 GiB` headroom for co-resident services on Spark 1 & 2).
 
 ## Build & Run
 
@@ -81,7 +84,7 @@ zig build native -Dfatbins=$PWD/fatbins -Doptimize=fast
 
 ### 2. Copy binary to all 4 Sparks and launch
 
-Ensure `<MODEL_DIR>/flashindexer/flashindexer.safetensors` is present alongside the 128 model shards (auto-detected at startup). Copy `zig-out/native/bin/tensorfold-native` to all four Sparks, then run:
+Ensure `<MODEL_DIR>/flashindexer/flashindexer.safetensors` is present alongside the 128 model shards (auto-detected at startup). Copy `zig-out/native/bin/tensorfold-native` to all four Sparks, then run (set `LEARN_DIR` to enable restart-persistent NVMe prompt caching for multi-turn agents):
 
 ```sh
 MODEL_DIR=/path/to/ERNIE-5.5-Flash-Preview \
@@ -90,6 +93,9 @@ MASTER_IP=192.0.2.1 \
 RANK1_HOST=user@192.0.2.2 \
 RANK2_HOST=user@192.0.2.3 \
 RANK3_HOST=user@192.0.2.4 \
+PROMPT_CACHE_GIB=6 \
+LEARN_DIR=/path/to/learn-cache \
+LEARN_GIB=64 \
 bash tensorfold/start_tensorfold.sh
 ```
 

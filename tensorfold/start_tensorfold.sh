@@ -15,6 +15,9 @@ BIND_HOST="${BIND_HOST:-127.0.0.1}"
 PORT="${PORT:-8888}"
 SERVED_NAME="${SERVED_NAME:-ERNIE-5.5-Flash-Preview}"
 CONTEXT="${CONTEXT:-262144}"
+PROMPT_CACHE_GIB="${PROMPT_CACHE_GIB:-6}"
+LEARN_DIR="${LEARN_DIR:-}"
+LEARN_GIB="${LEARN_GIB:-64}"
 IFACE="${IFACE:-enp1s0f1np1}"
 IB_HCA="${IB_HCA:-rocep1s0f1,roceP2p1s0f1}"
 LOG_DIR="${LOG_DIR:-/tmp/tensorfold-ernie55-logs}"
@@ -25,7 +28,11 @@ if [ -n "$LIB_DIR" ]; then
   ENV_COMMON="LD_LIBRARY_PATH=$LIB_DIR $ENV_COMMON"
 fi
 
-ARGS_COMMON="$MODEL_DIR --backend cuda --host $BIND_HOST --port $PORT --name $SERVED_NAME --context $CONTEXT --thinking --prompt-cache-gib ${PROMPT_CACHE_GIB:-6} --tp 4 --master $MASTER_IP --master-port $MASTER_PORT"
+ARGS_COMMON="$MODEL_DIR --backend cuda --host $BIND_HOST --port $PORT --name $SERVED_NAME --context $CONTEXT --thinking --prompt-cache-gib $PROMPT_CACHE_GIB --tp 4 --master $MASTER_IP --master-port $MASTER_PORT"
+if [ -n "$LEARN_DIR" ]; then
+  mkdir -p "$LEARN_DIR"
+  ARGS_COMMON="$ARGS_COMMON --learn --learn-dir $LEARN_DIR --learn-gib $LEARN_GIB --learn-conversations"
+fi
 
 # Launch workers (ranks 3, 2, 1) first, then rank 0 (API server)
 ssh -o BatchMode=yes "$RANK3_HOST" "nohup env $ENV_COMMON $TF_BIN serve $ARGS_COMMON --rank 3 >/tmp/tf_ernie_r3.log 2>&1 </dev/null &"
